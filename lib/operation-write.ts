@@ -1,7 +1,12 @@
 import { Collection, Db, MongoClient } from 'mongodb';
 import { Link } from './db-link';
 import { MgCollectionProperties, MgRequest, MgResult, MgW } from './types';
-import { validateDocumentData } from './query-validator';
+import {
+	resolveMaxDocSize,
+	resolveMaxFieldSize,
+	validateDocumentData,
+	validateDocumentSize
+} from './query-validator';
 import { errWithDiagnostic, formatDiagnosticMessage, logFromLink } from './logger';
 
 export class ConcurrentModificationError extends Error {
@@ -513,9 +518,28 @@ export async function write(mongo: Link, collection: string, request: MgRequest)
 	if (request.data === undefined) {
 		return { response: { error: 'data undefined' } };
 	}
-	const valDoc = validateDocumentData(request.data);
+	const maxFieldSize = resolveMaxFieldSize(conf);
+	const maxDocSize = resolveMaxDocSize(conf);
+	const valDoc = validateDocumentData(request.data, 0, maxFieldSize);
 	if (!valDoc.valid) {
-		return { response: { error: valDoc.reason || 'documento con propiedad no permitida' } };
+		const reason = valDoc.reason || 'documento con propiedad no permitida';
+		if (reason.includes('exceeds maximum allowed size')) {
+			return errWithDiagnostic(
+				reason,
+				`Field size limit exceeded on collection '${collection}' during 'write': ${reason} (maxFieldSize: ${maxFieldSize})`,
+				{ reason: 'field_size_exceeded', collection, operation: 'write', maxFieldSize }
+			);
+		}
+		return { response: { error: reason } };
+	}
+	const valSize = validateDocumentSize(request.data, maxDocSize);
+	if (!valSize.valid) {
+		const reason = valSize.reason || `Document exceeds maximum allowed size (${maxDocSize} bytes)`;
+		return errWithDiagnostic(
+			reason,
+			`Document size limit exceeded on collection '${collection}' during 'write': ${reason} (maxDocSize: ${maxDocSize})`,
+			{ reason: 'document_size_exceeded', collection, operation: 'write', maxDocSize }
+		);
 	}
 
 	const idColl = mongo.getCollectionId(collection);

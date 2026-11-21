@@ -2,6 +2,8 @@ import { AggregationCursor, Collection, Db, FindCursor, MongoClient } from 'mong
 import { docProcess } from './docs-process';
 import { createLink, Link } from './db-link';
 import {
+	DEFAULT_MAX_DOC_SIZE,
+	DEFAULT_MAX_FIELD_SIZE,
 	MgCollectionProperties,
 	MgCollections,
 	MgLogger,
@@ -78,6 +80,12 @@ function normalizeCollections(inputCollections: MgCollections, logger?: MgLogger
 		}
 		if (!config.required) {
 			config.required = [];
+		}
+		if (!config.maxDocSize) {
+			config.maxDocSize = DEFAULT_MAX_DOC_SIZE;
+		}
+		if (!config.maxFieldSize) {
+			config.maxFieldSize = DEFAULT_MAX_FIELD_SIZE;
 		}
 		if (config.workflow) {
 			const wf = config.workflow;

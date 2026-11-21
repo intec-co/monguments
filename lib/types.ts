@@ -1,3 +1,6 @@
+export const DEFAULT_MAX_DOC_SIZE = 32768;
+export const DEFAULT_MAX_FIELD_SIZE = 4096;
+
 export type MgProperties = {
 	closed: string;
 	date: string;
@@ -45,6 +48,8 @@ export type MgCollectionProperties = {
 	regex?: Array<string> | '*';
 	regexFullSearch?: boolean;
 	indexes?: Array<MgIndexDefinition>;
+	maxDocSize?: number;
+	maxFieldSize?: number;
 }
 
 export type MgIndexOptions = {

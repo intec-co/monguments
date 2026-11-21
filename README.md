@@ -50,6 +50,7 @@ A high-level TypeScript document management library for MongoDB providing built-
 - 🔢 **Auto-Increment Numeric IDs**: Built-in sequence counter support using an internal `counters` collection (`idAuto: true`).
 - 🔗 **Aggregations & Lookups**: Simplified `$lookup` aggregation pipelines and relational collection linking.
 - 🛡️ **Hybrid Runtime Validation**: Strict Zod schema validation for collection configurations (`MgCollections`) during initialization, paired with high-performance native request validation for incoming operations (`MgRequest`, `AdvancedPermission`).
+- 📏 **Document & Field Size Limits (`maxDocSize` & `maxFieldSize`)**: Least-privilege storage protection enabled by default (`32 KB` BSON document limit, `4 KB` UTF-8/binary field limit), overridable per collection, with atomic cumulative growth enforcement (`$expr` + `$bsonSize`) on `set` and `add`.
 - 📊 **Decoupled Logger Injection (`MgLogger`)**: Inject a callback function or logger object (`debug`, `info`, `warn`, `error`) to capture internal database errors, stacktraces, NoSQL security rejections, concurrency retries, and index creation events using your host application's logging pipeline.
 
 ---

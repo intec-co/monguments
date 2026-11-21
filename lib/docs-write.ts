@@ -1,7 +1,12 @@
 import { Link } from './db-link';
 import { MgRequest, MgResult, MgW } from './types';
 import { write } from './operation-write';
-import { validateDocumentData } from './query-validator';
+import {
+	resolveMaxDocSize,
+	resolveMaxFieldSize,
+	validateDocumentData,
+	validateDocumentSize
+} from './query-validator';
 import { errWithDiagnostic } from './logger';
 
 export async function docWrite(mongo: Link, collection: string, request: MgRequest, permissions: string): Promise<MgResult> {
@@ -25,8 +30,11 @@ export async function docWrite(mongo: Link, collection: string, request: MgReque
 					);
 				}
 
+				const maxFieldSize = resolveMaxFieldSize(collProperties);
+				const maxDocSize = resolveMaxDocSize(collProperties);
 				const isAllNewAutoDocs = collProperties.idAuto && request.data.every(doc =>
-					validateDocumentData(doc).valid &&
+					validateDocumentData(doc, 0, maxFieldSize).valid &&
+					validateDocumentSize(doc, maxDocSize).valid &&
 					(!doc[idColl] || doc[idColl] === -1) &&
 					(!collProperties.required.length || collProperties.required.every(req => doc[req] !== undefined))
 				);

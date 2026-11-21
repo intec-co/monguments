@@ -87,6 +87,8 @@ export interface MgCollectionProperties {
   exclusive?: boolean;                // Restrict writes strictly to owner (default: false)
   upsert?: boolean;                   // Enable upsert on 'set' operations (default: false)
   maxLimit?: number;                  // Maximum read query pagination clamp (default: 1000)
+  maxDocSize?: number;                // Maximum document BSON size in bytes (default: 32768 / 32 KB; enforced atomically on write, set, add, transition)
+  maxFieldSize?: number;              // Maximum individual string (UTF-8 bytes) or binary field size in bytes (default: 4096 / 4 KB)
   regex?: string[] | '*';             // Fields allowed for $regex queries
   regexFullSearch?: boolean;          // If true, enables partial/substring regex search (default: false)
   projections?: any[];                // Custom indexed projections configuration

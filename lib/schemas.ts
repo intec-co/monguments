@@ -59,7 +59,9 @@ export const mgCollectionPropertiesSchema = z.object({
 	workflow: mgWorkflowConfigSchema.optional(),
 	regex: z.union([z.array(z.string()), z.literal('*')]).optional(),
 	regexFullSearch: z.boolean().optional(),
-	indexes: z.array(mgIndexDefinitionSchema).optional()
+	indexes: z.array(mgIndexDefinitionSchema).optional(),
+	maxDocSize: z.number().int().positive().optional(),
+	maxFieldSize: z.number().int().positive().optional()
 });
 
 export const mgCollectionsSchema = z.record(z.string(), mgCollectionPropertiesSchema);

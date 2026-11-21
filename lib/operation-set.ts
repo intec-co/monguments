@@ -1,7 +1,14 @@
 import { Collection } from 'mongodb';
 import { Link } from './db-link';
 import { MgCollectionProperties, MgRequest, MgResult } from './types';
-import { validateDocumentData, validateQueryFilter } from './query-validator';
+import {
+	calculateBsonSize,
+	resolveMaxDocSize,
+	resolveMaxFieldSize,
+	validateDocumentData,
+	validateDocumentSize,
+	validateQueryFilter
+} from './query-validator';
 import { errWithDiagnostic, formatDiagnosticMessage, logFromLink } from './logger';
 
 async function writeSet(
@@ -61,14 +68,70 @@ async function writeSet(
 		setObj._wClose = w;
 	}
 	if (Object.keys(setObj).length) {
+		const maxDocSize = resolveMaxDocSize(conf);
+		const incomingDelta =
+			calculateBsonSize(setObj) + (Object.keys(push).length ? calculateBsonSize(push) : 0);
+		if (incomingDelta > maxDocSize) {
+			return errWithDiagnostic(
+				`Document exceeds maximum allowed size (${incomingDelta} bytes > ${maxDocSize} bytes)`,
+				`Set mutation delta (${incomingDelta} bytes including history) exceeds maxDocSize (${maxDocSize} bytes) on collection '${targetColl}'`,
+				{
+					reason: 'document_size_exceeded',
+					collection: targetColl,
+					operation: 'set',
+					incomingBytes: incomingDelta,
+					maxDocSize
+				}
+			);
+		}
+
 		const update = {
 			$set: setObj,
 			$push: push
 		};
 		const upsert = conf.upsert;
 		const queryToUse = customQuery || request.data.query;
+		const maxExistingSize = maxDocSize - incomingDelta;
+		const sizeGuardedQuery = {
+			...queryToUse,
+			$expr: { $lte: [{ $bsonSize: '$$ROOT' }, maxExistingSize] }
+		};
 		try {
-			const result = await coll.updateOne(queryToUse, update, { upsert });
+			const result = await coll.updateOne(sizeGuardedQuery, update, { upsert: false });
+			const isExplicitZeroMatch = Boolean(
+				result &&
+				('matchedCount' in result || 'modifiedCount' in result) &&
+				!result.matchedCount &&
+				!result.modifiedCount &&
+				!result.upsertedCount
+			);
+
+			if (isExplicitZeroMatch) {
+				const exists = typeof coll.findOne === 'function'
+					? await coll.findOne(queryToUse, { projection: { _id: 1 } })
+					: null;
+				if (exists) {
+					return errWithDiagnostic(
+						`Document exceeds maximum allowed size (${maxDocSize} bytes)`,
+						`Cumulative document size limit exceeded on collection '${targetColl}' during 'set': existing document plus mutation delta (${incomingDelta} bytes) would exceed maxDocSize (${maxDocSize} bytes)`,
+						{
+							reason: 'document_size_exceeded',
+							collection: targetColl,
+							operation: 'set',
+							incomingBytes: incomingDelta,
+							maxDocSize
+						}
+					);
+				}
+				if (upsert) {
+					await coll.updateOne(queryToUse, update, { upsert: true });
+					return { response: { msg: 'información guardada' } };
+				}
+				if (customQuery) {
+					return { response: { error: 'not_matched' } };
+				}
+			}
+
 			if (customQuery) {
 				const isMatched =
 					result &&
@@ -119,11 +182,31 @@ export async function set(mongo: Link, collection: string, request: MgRequest): 
 	if (!validQ.valid) {
 		return { response: { error: validQ.reason || 'Consulta no válida' } };
 	}
-	if (!validateDocumentData(request.data.set).valid) {
+	const conf: MgCollectionProperties | undefined = mongo.getCollectionProperties(collection);
+	const maxFieldSize = resolveMaxFieldSize(conf);
+	const maxDocSize = resolveMaxDocSize(conf);
+	const valSetData = validateDocumentData(request.data.set, 0, maxFieldSize);
+	if (!valSetData.valid) {
+		const reason = valSetData.reason || 'documento con propiedad no permitida';
+		if (reason.includes('exceeds maximum allowed size')) {
+			return errWithDiagnostic(
+				reason,
+				`Field size limit exceeded on collection '${collection}' during 'set': ${reason} (maxFieldSize: ${maxFieldSize})`,
+				{ reason: 'field_size_exceeded', collection, operation: 'set', maxFieldSize }
+			);
+		}
 		return { response: { error: 'documento con propiedad no permitida' } };
 	}
+	const valSetSize = validateDocumentSize(request.data.set, maxDocSize);
+	if (!valSetSize.valid) {
+		const reason = valSetSize.reason || `Document exceeds maximum allowed size (${maxDocSize} bytes)`;
+		return errWithDiagnostic(
+			reason,
+			`Document size limit exceeded on collection '${collection}' during 'set': ${reason} (maxDocSize: ${maxDocSize})`,
+			{ reason: 'document_size_exceeded', collection, operation: 'set', maxDocSize }
+		);
+	}
 	const coll = mongo.db.collection(collection);
-	const conf: MgCollectionProperties | undefined = mongo.getCollectionProperties(collection);
 	if (conf) {
 		const p = conf.properties;
 		const query = { ...request.data.query };
@@ -151,7 +234,7 @@ export async function set(mongo: Link, collection: string, request: MgRequest): 
 					mongo,
 					collection
 				);
-				if (atomicRes.response && atomicRes.response.msg) {
+				if (atomicRes.response && (atomicRes.response.msg || atomicRes.response.error?.includes('exceeds maximum allowed size'))) {
 					return atomicRes;
 				}
 

@@ -1,4 +1,5 @@
-import { MgCollectionProperties } from './types';
+import { BSON } from 'mongodb';
+import { DEFAULT_MAX_DOC_SIZE, DEFAULT_MAX_FIELD_SIZE, MgCollectionProperties } from './types';
 
 export const ALLOWED_QUERY_OPERATORS = new Set([
 	'$eq', '$ne', '$gt', '$gte', '$lt', '$lte', '$in', '$nin',
@@ -325,11 +326,80 @@ export const validateQueryFilter = (query: any, depth: number = 0, allowLeadingW
 	return { valid: true };
 };
 
+export const resolveMaxDocSize = (conf?: MgCollectionProperties): number => {
+	return conf?.maxDocSize && conf.maxDocSize > 0 ? conf.maxDocSize : DEFAULT_MAX_DOC_SIZE;
+};
+
+export const resolveMaxFieldSize = (conf?: MgCollectionProperties): number => {
+	return conf?.maxFieldSize && conf.maxFieldSize > 0 ? conf.maxFieldSize : DEFAULT_MAX_FIELD_SIZE;
+};
+
+/**
+ * Calculates the exact BSON serialized size in bytes of a document object.
+ */
+export const calculateBsonSize = (doc: Record<string, any>): number => {
+	if (!doc || typeof doc !== 'object') {
+		return 0;
+	}
+	try {
+		return BSON.calculateObjectSize(doc);
+	} catch {
+		return Buffer.byteLength(JSON.stringify(doc), 'utf8');
+	}
+};
+
+/**
+ * Validates that a document (or each document in a batch array) does not exceed maxDocSize in BSON bytes.
+ */
+export const validateDocumentSize = (data: any, maxDocSize: number = DEFAULT_MAX_DOC_SIZE): ValidationResult => {
+	if (data === null || data === undefined || typeof data !== 'object') {
+		return { valid: true };
+	}
+
+	if (Array.isArray(data)) {
+		for (const item of data) {
+			if (item && typeof item === 'object' && !Array.isArray(item)) {
+				const size = calculateBsonSize(item);
+				if (size > maxDocSize) {
+					return {
+						valid: false,
+						reason: `Document exceeds maximum allowed size (${size} bytes > ${maxDocSize} bytes)`
+					};
+				}
+			}
+		}
+		return { valid: true };
+	}
+
+	const size = calculateBsonSize(data);
+	if (size > maxDocSize) {
+		return {
+			valid: false,
+			reason: `Document exceeds maximum allowed size (${size} bytes > ${maxDocSize} bytes)`
+		};
+	}
+
+	return { valid: true };
+};
+
+const formatFieldSizeError = (fieldPath: string, actual: number, limit: number): string => {
+	if (!fieldPath) {
+		return `Field value exceeds maximum allowed size (${actual} bytes > ${limit} bytes)`;
+	}
+	return `Field '${fieldPath}' exceeds maximum allowed size (${actual} bytes > ${limit} bytes)`;
+};
+
 /**
  * Recursively validates that document data to insert or update (set/write/add)
- * does not contain '$', prototype pollution keys, or excessive nesting depth.
+ * does not contain '$', prototype pollution keys, excessive nesting depth,
+ * or individual string/binary fields exceeding maxFieldSize (UTF-8 / binary bytes).
  */
-export const validateDocumentData = (data: any, depth: number = 0): ValidationResult => {
+export const validateDocumentData = (
+	data: any,
+	depth: number = 0,
+	maxFieldSize?: number,
+	fieldPath: string = ''
+): ValidationResult => {
 	if (depth > MAX_DEPTH) {
 		return {
 			valid: false,
@@ -341,7 +411,43 @@ export const validateDocumentData = (data: any, depth: number = 0): ValidationRe
 		return { valid: true };
 	}
 
+	if (typeof data === 'string') {
+		if (maxFieldSize !== undefined) {
+			const byteLen = Buffer.byteLength(data, 'utf8');
+			if (byteLen > maxFieldSize) {
+				return {
+					valid: false,
+					reason: formatFieldSizeError(fieldPath, byteLen, maxFieldSize)
+				};
+			}
+		}
+		return { valid: true };
+	}
+
 	if (typeof data !== 'object') {
+		return { valid: true };
+	}
+
+	if (Buffer.isBuffer(data) || data instanceof Uint8Array) {
+		if (maxFieldSize !== undefined && data.byteLength > maxFieldSize) {
+			return {
+				valid: false,
+				reason: formatFieldSizeError(fieldPath, data.byteLength, maxFieldSize)
+			};
+		}
+		return { valid: true };
+	}
+
+	if (data._bsontype === 'Binary') {
+		if (maxFieldSize !== undefined) {
+			const byteLen = typeof data.length === 'function' ? data.length() : (data.buffer?.byteLength ?? 0);
+			if (byteLen > maxFieldSize) {
+				return {
+					valid: false,
+					reason: formatFieldSizeError(fieldPath, byteLen, maxFieldSize)
+				};
+			}
+		}
 		return { valid: true };
 	}
 
@@ -350,8 +456,9 @@ export const validateDocumentData = (data: any, depth: number = 0): ValidationRe
 	}
 
 	if (Array.isArray(data)) {
-		for (const item of data) {
-			const res = validateDocumentData(item, depth + 1);
+		for (let i = 0; i < data.length; i++) {
+			const itemPath = fieldPath ? `${fieldPath}[${i}]` : `[${i}]`;
+			const res = validateDocumentData(data[i], depth + 1, maxFieldSize, itemPath);
 			if (!res.valid) {
 				return res;
 			}
@@ -377,7 +484,8 @@ export const validateDocumentData = (data: any, depth: number = 0): ValidationRe
 			};
 		}
 
-		const res = validateDocumentData(data[key], depth + 1);
+		const nextPath = fieldPath ? `${fieldPath}.${key}` : key;
+		const res = validateDocumentData(data[key], depth + 1, maxFieldSize, nextPath);
 		if (!res.valid) {
 			return res;
 		}
@@ -457,6 +565,8 @@ export const validateRequest = (request: any, conf?: MgCollectionProperties): Va
 	}
 
 	const isFullSearch = conf?.regexFullSearch === true;
+	const maxDocSize = resolveMaxDocSize(conf);
+	const maxFieldSize = resolveMaxFieldSize(conf);
 
 	const op = request.operation;
 	if (op === 'read' || op === 'readList' || op === 'count' || op === 'close') {
@@ -472,24 +582,57 @@ export const validateRequest = (request: any, conf?: MgCollectionProperties): Va
 			const regRes = processAndValidateRegex(request.query, conf, op);
 			if (!regRes.valid) { return regRes; }
 		}
-	} else if (op === 'write' || op === 'add') {
+	} else if (op === 'write') {
 		if (request.data) {
-			const res = validateDocumentData(request.data);
+			const res = validateDocumentData(request.data, 0, maxFieldSize);
 			if (!res.valid) { return res; }
+			const sizeRes = validateDocumentSize(request.data, maxDocSize);
+			if (!sizeRes.valid) { return sizeRes; }
+		}
+		if (request.query) {
+			const res = validateQueryFilter(request.query, 0, isFullSearch);
+			if (!res.valid) { return res; }
+		}
+	} else if (op === 'add') {
+		if (request.data) {
+			const baseRes = validateDocumentData(request.data);
+			if (!baseRes.valid) { return baseRes; }
+			const targetPayload = request.data.add !== undefined ? request.data.add : request.data;
+			const fieldRes = validateDocumentData(targetPayload, 0, maxFieldSize);
+			if (!fieldRes.valid) { return fieldRes; }
+			const sizeRes = validateDocumentSize(targetPayload, maxDocSize);
+			if (!sizeRes.valid) { return sizeRes; }
 		}
 		if (request.query) {
 			const res = validateQueryFilter(request.query, 0, isFullSearch);
 			if (!res.valid) { return res; }
 		}
 	} else if (op === 'set') {
-		if (request.data) {
+		if (Array.isArray(request.data)) {
+			for (const item of request.data) {
+				if (item && typeof item === 'object') {
+					if (item.query) {
+						const res = validateQueryFilter(item.query, 0, isFullSearch);
+						if (!res.valid) { return res; }
+					}
+					if (item.set) {
+						const res = validateDocumentData(item.set, 0, maxFieldSize);
+						if (!res.valid) { return res; }
+						const sizeRes = validateDocumentSize(item.set, maxDocSize);
+						if (!sizeRes.valid) { return sizeRes; }
+					}
+				}
+			}
+		} else if (request.data) {
 			if (request.data.query) {
 				const res = validateQueryFilter(request.data.query, 0, isFullSearch);
 				if (!res.valid) { return res; }
 			}
 			if (request.data.set) {
-				const res = validateDocumentData(request.data.set);
+				const res = validateDocumentData(request.data.set, 0, maxFieldSize);
 				if (!res.valid) { return res; }
+				const sizeRes = validateDocumentSize(request.data.set, maxDocSize);
+				if (!sizeRes.valid) { return sizeRes; }
 			}
 		}
 		if (request.query) {
@@ -497,8 +640,31 @@ export const validateRequest = (request: any, conf?: MgCollectionProperties): Va
 			if (!res.valid) { return res; }
 		}
 		if (request.set) {
-			const res = validateDocumentData(request.set);
+			const res = validateDocumentData(request.set, 0, maxFieldSize);
 			if (!res.valid) { return res; }
+			const sizeRes = validateDocumentSize(request.set, maxDocSize);
+			if (!sizeRes.valid) { return sizeRes; }
+		}
+	} else if (op === 'transition') {
+		if (request.query) {
+			const res = validateQueryFilter(request.query, 0, isFullSearch);
+			if (!res.valid) { return res; }
+		}
+		if (request.data && typeof request.data === 'object' && !Array.isArray(request.data)) {
+			if (request.data.query) {
+				const res = validateQueryFilter(request.data.query, 0, isFullSearch);
+				if (!res.valid) { return res; }
+			}
+			const payloadOnly: Record<string, any> = {};
+			for (const [k, v] of Object.entries(request.data)) {
+				if (k !== 'query') {
+					payloadOnly[k] = v;
+				}
+			}
+			const fieldRes = validateDocumentData(payloadOnly, 0, maxFieldSize);
+			if (!fieldRes.valid) { return fieldRes; }
+			const sizeRes = validateDocumentSize(payloadOnly, maxDocSize);
+			if (!sizeRes.valid) { return sizeRes; }
 		}
 	} else {
 		if (request.query) {
