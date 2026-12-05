@@ -357,10 +357,12 @@ For `versionable: true` collections, `newVersion` implements a multi-tier transa
    - In standalone mode without transactions, if successor `insertOne` fails after predecessor retirement, immediately executes a compensating rollback restoring `_isLast: true` on the predecessor document.
    - Prevents entities from becoming orphaned or invisible to active queries.
 
-4. **Tier 4: Jittered Exponential Backoff Retry Loop**:
-   - Retries up to 10 attempts on concurrency collision or during in-flight version transitions.
+4. **Tier 4: Jittered Exponential Backoff Retry Loop, Legacy Normalization & Strict Orphan Guard**:
+   - Retries up to 10 attempts (`WRITE_MAX_RETRIES = 10`) on concurrency collision or during in-flight version transitions.
    - Uses exponential backoff with randomized jitter (`10ms * attempt + random(20ms)`) to prevent thundering herd.
    - Re-reads latest active document and dynamically re-evaluates write mode (`updateVersion` vs `newVersion`).
+   - **Legacy Document Normalization**: If `{ [id]: targetId, [isLast]: true }` returns no document, the engine checks `{ [id]: targetId, [isLast]: null }` (matching documents missing `isLast` or set to `null`). Because in-flight transitions always mark the predecessor `isLast: false`, legacy unversioned documents are normalized directly via atomic CAS (`[isLast]: null` → `[isLast]: true`) instead of retrying as a false concurrency conflict.
+   - **Strict Retired-Only / Orphan Rejection**: Only retries as an in-flight transition when `{ [id]: targetId, [isLast]: false }` exists, logging full diagnostic metadata (`idField`, `targetId`, `isLastField`, `existingIsLast`, `attempt`, `maxRetries`). If no active version appears after 10 attempts, strictly rejects with `reason: 'no_active_version_found'` instead of silently reactivating invalidated or orphaned entities.
 
 ---
 
@@ -530,8 +532,13 @@ const request: MgRequestRead = {
 const cursor = monguments.read('products', request);
 ```
 
-#### Relational BSON 16 MB Overflow Protection
+#### Relational BSON 16 MB Overflow Protection & Pipeline Pushdown
 When `asArray: true` is configured, Monguments transforms lookups into aggregation pipelines with an automatic safety `$limit` ceiling (`collectionLinkConf.maxLimit || 1000`). Custom `limit` (capped by `maxLimit`), `skip`, and `sort` options in `MgLink` are supported to prevent unbounded arrays from exceeding MongoDB's 16 MB BSON document size limit.
+
+Additionally, Monguments supports:
+- **Pipeline Pushdown**: In `read` and `readList` aggregations, `$sort`, `$skip`, and `$limit` are placed **before** `$lookup` stages whenever `params.sort` does not reference any linked alias (`link.to`), ensuring joins only run for the current page.
+- **Per-Link Projections (`link.project`) & History Exclusion (`excludeHistory`)**: Individual links can project minimal fields via `link.project` (yielding to server-configured `projections` when defined), and `params.excludeHistory` / `link.excludeHistory` strips fields matching `properties.history` (`*_h`, `_h_*`, etc.).
+- **Compound Owner-Safe Links (`link.extraMatch`)**: Maps `{ [foreignField]: rootField }` inside `$expr.$and` while preserving strict `owner` matching.
 
 ---
 

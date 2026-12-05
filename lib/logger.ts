@@ -99,6 +99,19 @@ export function translateErrorToEnglish(msg: string): string {
 		case 'Conflicto de concurrencia en updateVersion tras múltiples intentos':
 			return 'Concurrency conflict in updateVersion after multiple attempts';
 		default: {
+			if (msg.startsWith('Conflicto de concurrencia al buscar versión activa tras ') && msg.endsWith(' intentos')) {
+				const attempts = msg.slice('Conflicto de concurrencia al buscar versión activa tras '.length, -' intentos'.length);
+				return `Concurrency conflict while searching for active version after ${attempts} attempts`;
+			}
+			if (msg.startsWith('Conflicto de concurrencia tras ') && msg.endsWith(' intentos')) {
+				const attempts = msg.slice('Conflicto de concurrencia tras '.length, -' intentos'.length);
+				return `Concurrency conflict after ${attempts} attempts`;
+			}
+			if (msg.startsWith('Error newVersion concurrente tras ')) {
+				return msg
+					.replace('Error newVersion concurrente tras ', 'Concurrent newVersion error after ')
+					.replace(' intentos: ', ' attempts: ');
+			}
 			if (msg.startsWith('La colección: ') && msg.endsWith(' no esta configurada')) {
 				const coll = msg.slice('La colección: '.length, -' no esta configurada'.length);
 				return `Collection '${coll}' is not configured`;

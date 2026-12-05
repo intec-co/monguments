@@ -494,9 +494,11 @@ export const validateDocumentData = (
 	return { valid: true };
 };
 
+const SAFE_FIELD_PATH_PATTERN = /^[a-zA-Z0-9_.]+$/;
+
 /**
- * Validates read parameters (lookup, sort, project) to prevent injection of
- * disallowed aggregation stages (e.g., $out, $merge, $where).
+ * Validates read parameters (lookup, sort, project, link) to prevent injection of
+ * disallowed aggregation stages (e.g., $out, $merge, $where) and unsafe link projections/matches.
  */
 export const validateReadParams = (params: any, depth: number = 0): ValidationResult => {
 	if (depth > MAX_DEPTH) {
@@ -508,6 +510,69 @@ export const validateReadParams = (params: any, depth: number = 0): ValidationRe
 
 	if (!params || typeof params !== 'object') {
 		return { valid: true };
+	}
+
+	if (Array.isArray(params.link)) {
+		for (const singleLink of params.link) {
+			if (!singleLink || typeof singleLink !== 'object' || Array.isArray(singleLink)) {
+				continue;
+			}
+			if (singleLink.project !== undefined) {
+				if (typeof singleLink.project !== 'object' || singleLink.project === null || Array.isArray(singleLink.project)) {
+					return {
+						valid: false,
+						reason: 'Invalid link project: must be a plain object'
+					};
+				}
+				for (const [k, v] of Object.entries(singleLink.project)) {
+					if (PROTOTYPE_POLLUTION_KEYS.has(k.toLowerCase())) {
+						return {
+							valid: false,
+							reason: `Prototype pollution key in link project: ${k}`
+						};
+					}
+					if (k.startsWith('$')) {
+						return {
+							valid: false,
+							reason: `Disallowed operator in link project: ${k}`
+						};
+					}
+					if (v !== 0 && v !== 1 && v !== true && v !== false) {
+						return {
+							valid: false,
+							reason: `Invalid projection value for field '${k}' in link project`
+						};
+					}
+				}
+			}
+			if (singleLink.extraMatch !== undefined) {
+				if (typeof singleLink.extraMatch !== 'object' || singleLink.extraMatch === null || Array.isArray(singleLink.extraMatch)) {
+					return {
+						valid: false,
+						reason: 'Invalid link extraMatch: must be a plain object'
+					};
+				}
+				for (const [foreignField, rootField] of Object.entries(singleLink.extraMatch)) {
+					if (
+						typeof foreignField !== 'string' ||
+						typeof rootField !== 'string' ||
+						PROTOTYPE_POLLUTION_KEYS.has(foreignField.toLowerCase()) ||
+						PROTOTYPE_POLLUTION_KEYS.has(rootField.toLowerCase())
+					) {
+						return {
+							valid: false,
+							reason: `Prototype pollution or non-string key in link extraMatch: ${foreignField}`
+						};
+					}
+					if (!SAFE_FIELD_PATH_PATTERN.test(foreignField) || !SAFE_FIELD_PATH_PATTERN.test(rootField)) {
+						return {
+							valid: false,
+							reason: `Invalid field path in link extraMatch: '${foreignField}': '${rootField}'`
+						};
+					}
+				}
+			}
+		}
 	}
 
 	const checkObjectKeys = (obj: any, currentDepth: number): ValidationResult => {

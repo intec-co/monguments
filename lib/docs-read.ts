@@ -26,6 +26,98 @@ function verifyPermissions(mongo: Link, singleLink: MgLink, collectionConf: MgCo
 	return false;
 }
 
+export function matchesHistoryPattern(key: string, pattern: string): boolean {
+	if (!pattern) {
+		return false;
+	}
+	const starIdx = pattern.indexOf('*');
+	if (starIdx === -1) {
+		return key === pattern;
+	}
+	const prefix = pattern.slice(0, starIdx);
+	const suffix = pattern.slice(starIdx + 1);
+	return key.length >= prefix.length + suffix.length && key.startsWith(prefix) && key.endsWith(suffix);
+}
+
+export function stripHistoryFields<T>(value: T, pattern: string): T {
+	if (value === null || value === undefined || typeof value !== 'object') {
+		return value;
+	}
+	if (Array.isArray(value)) {
+		return value.map(item => stripHistoryFields(item, pattern)) as unknown as T;
+	}
+	if (value instanceof Date || Buffer.isBuffer(value) || value instanceof Uint8Array) {
+		return value;
+	}
+	const proto = Object.getPrototypeOf(value);
+	if (proto !== Object.prototype && proto !== null) {
+		return value;
+	}
+	const result: Record<string, unknown> = {};
+	for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+		if (matchesHistoryPattern(key, pattern)) {
+			continue;
+		}
+		result[key] = stripHistoryFields(val, pattern);
+	}
+	return result as T;
+}
+
+function resolveHistoryPattern(conf?: MgCollectionProperties): string {
+	return conf?.properties?.history || '*_h';
+}
+
+function applyHistoryExclusion<T>(mongo: Link, collection: string, data: T, req: MgRequest): T {
+	if (data === null || data === undefined) {
+		return data;
+	}
+	const rootConf = mongo.getCollectionProperties(collection);
+	const rootPattern = resolveHistoryPattern(rootConf);
+	const links = req.params?.link;
+
+	if (req.params?.excludeHistory === true) {
+		let cleaned = stripHistoryFields(data, rootPattern);
+		if (Array.isArray(links)) {
+			for (const singleLink of links) {
+				const linkConf = mongo.getCollectionProperties(singleLink.collection);
+				const linkPattern = resolveHistoryPattern(linkConf);
+				if (linkPattern !== rootPattern) {
+					cleaned = stripHistoryInField(cleaned, singleLink.to, linkPattern);
+				}
+			}
+		}
+		return cleaned;
+	}
+
+	if (Array.isArray(links)) {
+		let cleaned = data;
+		for (const singleLink of links) {
+			if (singleLink.excludeHistory === true) {
+				const linkConf = mongo.getCollectionProperties(singleLink.collection);
+				const linkPattern = resolveHistoryPattern(linkConf);
+				cleaned = stripHistoryInField(cleaned, singleLink.to, linkPattern);
+			}
+		}
+		return cleaned;
+	}
+
+	return data;
+}
+
+function stripHistoryInField<T>(data: T, field: string, pattern: string): T {
+	if (Array.isArray(data)) {
+		return data.map(item => stripHistoryInField(item, field, pattern)) as unknown as T;
+	}
+	if (data && typeof data === 'object' && field in (data as Record<string, unknown>)) {
+		const record = data as Record<string, unknown>;
+		return {
+			...record,
+			[field]: stripHistoryFields(record[field], pattern)
+		} as T;
+	}
+	return data;
+}
+
 function getProjection(collectionConf: MgCollectionProperties, collectionLink: string): any {
 	if (!collectionConf.projections) {
 		return;
@@ -84,7 +176,8 @@ function prepareLinkLookup(mongo: Link, collection: string, req: MgRequest): voi
 				const idColl = collectionLinkConf.id || '_id';
 				const isVersionable = collectionLinkConf.versionable;
 				const isLast = isVersionable ? collectionLinkConf.properties?.isLast : undefined;
-				const projection = getProjection(collectionLinkConf, collectionLink);
+				const serverProjection = getProjection(collectionLinkConf, collectionLink);
+				const projection = serverProjection || singleLink.project;
 
 				let targetForeignField: string = collectionLinkConf.owner || idColl;
 				const extraConditions: Record<string, any> = {};
@@ -160,11 +253,30 @@ function prepareLinkLookup(mongo: Link, collection: string, req: MgRequest): voi
 
 				const asArray = singleLink.asArray === true;
 				const hasCustomArrayOptions = asArray || singleLink.limit !== undefined || singleLink.sort !== undefined || singleLink.skip !== undefined;
-				const usePipeline = isVersionable || Object.keys(extraConditions).length > 0 || hasCustomArrayOptions;
+				const hasExtraMatch = Boolean(singleLink.extraMatch && Object.keys(singleLink.extraMatch).length > 0);
+				const hasLinkProject = Boolean(projection);
+				const usePipeline = isVersionable || Object.keys(extraConditions).length > 0 || hasCustomArrayOptions || hasExtraMatch || hasLinkProject;
 
 				if (usePipeline) {
+					const letVars: Record<string, string> = { fromVal: `$${singleLink.from}` };
+					let exprDoc: Record<string, any>;
+					if (hasExtraMatch && singleLink.extraMatch) {
+						const sortedEntries = Object.entries(singleLink.extraMatch).sort((a, b) => a[0].localeCompare(b[0]));
+						const andConditions: Array<Record<string, any>> = [
+							{ $eq: [`$${targetForeignField}`, '$$fromVal'] }
+						];
+						sortedEntries.forEach(([foreignField, rootField], idx) => {
+							const varName = `extra_${idx}`;
+							letVars[varName] = `$${rootField}`;
+							andConditions.push({ $eq: [`$${foreignField}`, `$$${varName}`] });
+						});
+						exprDoc = { $and: andConditions };
+					} else {
+						exprDoc = { $eq: [`$${targetForeignField}`, '$$fromVal'] };
+					}
+
 					const matchDoc: Record<string, any> = {
-						$expr: { $eq: [`$${targetForeignField}`, '$$fromVal'] },
+						$expr: exprDoc,
 						...(isLast ? { [isLast]: true } : {}),
 						...extraConditions
 					};
@@ -197,7 +309,7 @@ function prepareLinkLookup(mongo: Link, collection: string, req: MgRequest): voi
 					lookupStages.push({
 						$lookup: {
 							from: collectionLink,
-							let: { fromVal: `$${singleLink.from}` },
+							let: letVars,
 							pipeline,
 							as: singleLink.to
 						}
@@ -362,7 +474,7 @@ export async function readDoc(
 		if (!doc) {
 			return { response: { msg: 'No se encontraron documentos' } };
 		}
-		return { data: doc };
+		return { data: applyHistoryExclusion(mongo, collection, doc, req) };
 	} catch (err: any) {
 		return { response: { error: err?.message || 'Error al leer documento' } };
 	}
@@ -387,7 +499,7 @@ export async function readList(
 		if (!(array && array.length)) {
 			return { response: { msg: 'No se encontraron documentos' } };
 		}
-		return { data: array };
+		return { data: applyHistoryExclusion(mongo, collection, array, req) };
 	} catch (err: any) {
 		return { response: { error: err?.message || 'Error al leer documentos' } };
 	}

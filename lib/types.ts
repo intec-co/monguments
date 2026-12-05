@@ -156,6 +156,7 @@ export type MGParamsRead = {
 	project?: any;
 	skip?: number;
 	sort?: any;
+	excludeHistory?: boolean;
 }
 
 export type MgLink = {
@@ -167,6 +168,9 @@ export type MgLink = {
 	limit?: number;
 	skip?: number;
 	sort?: any;
+	project?: Record<string, 0 | 1 | boolean>;
+	excludeHistory?: boolean;
+	extraMatch?: Record<string, string>;
 }
 
 export type MongoLookup = {

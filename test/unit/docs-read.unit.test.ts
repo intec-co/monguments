@@ -1,5 +1,6 @@
 import { vi, Mock } from 'vitest';
-import { readDoc, readList } from '../../lib/docs-read';
+import { readDoc, readList, matchesHistoryPattern, stripHistoryFields } from '../../lib/docs-read';
+import { validateReadParams } from '../../lib/query-validator';
 import { read } from '../../lib/operation-read';
 import { hasPermission } from '../../lib/has-permission';
 import { MgRequest } from '../../lib/types';
@@ -839,6 +840,118 @@ describe('DocsRead', () => {
 
 			expect(mockReq.params?.project).toBeDefined();
 			expect(mockReq.params!.project.paperwork).toBe(1);
+		});
+
+		it('should apply link.project in pipeline and give precedence to server projections', async () => {
+			mockMongo.getCollectionProperties.mockImplementation((collName: string) => {
+				if (collName === 'testColl') return { owner: 'id', link: { person: true, universities: true } };
+				if (collName === 'person') return { id: 'id', owner: 'id', versionable: false, properties: {} };
+				if (collName === 'universities') return { id: 'id', versionable: false, projections: [{ n: 1 }], properties: {} };
+				return undefined;
+			});
+			(hasPermission as Mock).mockReturnValue(true);
+
+			mockReq.params = {
+				link: [
+					{
+						collection: 'person',
+						from: 'id',
+						to: 'person',
+						project: { id: 1, name: 1 }
+					},
+					{
+						collection: 'universities',
+						from: 'uniId',
+						to: 'uni',
+						project: { n: 1, secret: 1 }
+					}
+				]
+			} as any;
+
+			(read as Mock).mockReturnValue({ next: vi.fn().mockResolvedValue({ id: 1 }) });
+
+			await readDoc(mockMongo as any, 'testColl', mockReq, 'R--');
+
+			const stages = mockReq.params!.lookup as any[];
+			const personPipeline = stages[0].$lookup.pipeline;
+			expect(personPipeline[personPipeline.length - 1]).toEqual({ $project: { id: 1, name: 1, _id: 0 } });
+
+			const uniPipeline = stages[2].$lookup.pipeline;
+			expect(uniPipeline[uniPipeline.length - 1]).toEqual({ $project: { n: 1, _id: 0 } });
+		});
+
+		it('should support extraMatch with owner enforcement on link', async () => {
+			mockMongo.getCollectionProperties.mockImplementation((collName: string) => {
+				if (collName === 'testColl') return { owner: 'id', link: { paymentOrders: true } };
+				if (collName === 'paymentOrders') return { id: 'code', owner: 'id', versionable: true, properties: { isLast: 'isLast' } };
+				return undefined;
+			});
+			(hasPermission as Mock).mockReturnValue(true);
+
+			mockReq.params = {
+				link: [{
+					collection: 'paymentOrders',
+					from: 'id',
+					to: 'paymentOrder',
+					extraMatch: { code: 'orderCode' }
+				}]
+			} as any;
+
+			(read as Mock).mockReturnValue({ next: vi.fn().mockResolvedValue({ pw: 10 }) });
+
+			await readDoc(mockMongo as any, 'testColl', mockReq, 'R--');
+
+			const lookupStage = (mockReq.params!.lookup as any[])[0].$lookup;
+			expect(lookupStage.let).toEqual({ fromVal: '$id', extra_0: '$orderCode' });
+			expect(lookupStage.pipeline[0].$match.$expr).toEqual({
+				$and: [
+					{ $eq: ['$id', '$$fromVal'] },
+					{ $eq: ['$code', '$$extra_0'] }
+				]
+			});
+		});
+
+		it('should strip history fields recursively when excludeHistory is true on readList', async () => {
+			mockMongo.getCollectionProperties.mockImplementation((collName: string) => {
+				if (collName === 'paperwork') return { id: 'pw', owner: 'id', properties: { history: '*_h' } };
+				return undefined;
+			});
+			(hasPermission as Mock).mockReturnValue(true);
+
+			mockReq.params = { excludeHistory: true } as any;
+			const rawRows = [{
+				pw: 1,
+				status: 'pay',
+				status_h: [{ value: 'pay' }],
+				personExt: { sex: 'F', addressOfResidence_h: [{ value: 'Old' }] }
+			}];
+			(read as Mock).mockReturnValue({ toArray: vi.fn().mockResolvedValue(rawRows) });
+
+			const result = await readList(mockMongo as any, 'paperwork', mockReq, 'R--');
+			expect(result).toEqual({
+				data: [{
+					pw: 1,
+					status: 'pay',
+					personExt: { sex: 'F' }
+				}]
+			});
+		});
+
+		it('should validate link.project, link.extraMatch and history patterns', () => {
+			expect(matchesHistoryPattern('status_h', '*_h')).toBe(true);
+			expect(matchesHistoryPattern('_h_name', '_h_*')).toBe(true);
+			expect(matchesHistoryPattern('status', '*_h')).toBe(false);
+			expect(stripHistoryFields({ a: 1, a_h: [1], nested: { b: 2, b_h: [2] } }, '*_h')).toEqual({
+				a: 1,
+				nested: { b: 2 }
+			});
+
+			expect(validateReadParams({
+				link: [{ collection: 'person', from: 'id', to: 'person', project: { $where: 1 } }]
+			}).valid).toBe(false);
+			expect(validateReadParams({
+				link: [{ collection: 'paymentOrders', from: 'id', to: 'po', extraMatch: { $ne: 'orderCode' } }]
+			}).valid).toBe(false);
 		});
 	});
 });

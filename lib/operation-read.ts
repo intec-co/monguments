@@ -1,34 +1,74 @@
 import { AggregationCursor, FindCursor } from 'mongodb';
 import { isInclusiveProjection, processAndValidateRegex, validateQueryFilter, validateReadParams } from './query-validator';
 import { Link } from './db-link';
-import { MGParamsRead, MgRequestRead } from './types';
+import { MGParamsRead, MgLink, MgRequestRead } from './types';
 import { logFromLink } from './logger';
 
-function readAggregation(mongo: Link, collection: string, query: any, params: MGParamsRead): AggregationCursor {
-	const aggregation = [];
-	aggregation.push({ $match: query });
-	if (Array.isArray(params.lookup)) {
-		for (const collLookup of params.lookup as any[]) {
+export function sortReferencesLink(sort?: Record<string, any>, links?: MgLink[]): boolean {
+	if (!sort || typeof sort !== 'object' || !links || links.length === 0) {
+		return false;
+	}
+	const sortKeys = Object.keys(sort);
+	if (sortKeys.length === 0) {
+		return false;
+	}
+	for (const key of sortKeys) {
+		for (const singleLink of links) {
+			if (singleLink.to && (key === singleLink.to || key.startsWith(`${singleLink.to}.`))) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+function appendLookupStages(aggregation: any[], lookup: MGParamsRead['lookup']): void {
+	if (Array.isArray(lookup)) {
+		for (const collLookup of lookup as any[]) {
 			if (collLookup && typeof collLookup === 'object' && Object.keys(collLookup).some(k => k.startsWith('$'))) {
 				aggregation.push(collLookup);
 			} else {
 				aggregation.push({ $lookup: collLookup });
 			}
 		}
-	} else if (params.lookup && typeof params.lookup === 'object' && Object.keys(params.lookup).some(k => k.startsWith('$'))) {
-		aggregation.push(params.lookup);
+	} else if (lookup && typeof lookup === 'object' && Object.keys(lookup).some(k => k.startsWith('$'))) {
+		aggregation.push(lookup);
 	} else {
-		aggregation.push({ $lookup: params.lookup });
+		aggregation.push({ $lookup: lookup });
 	}
-	if (params.sort !== undefined) {
-		aggregation.push({ $sort: params.sort });
+}
+
+function readAggregation(mongo: Link, collection: string, query: any, params: MGParamsRead, op?: string): AggregationCursor {
+	const aggregation: any[] = [];
+	aggregation.push({ $match: query });
+
+	const effectiveLimit = params.limit !== undefined ? params.limit : (op === 'read' ? 1 : undefined);
+	const sortOnLink = sortReferencesLink(params.sort, params.link);
+
+	if (!sortOnLink) {
+		if (params.sort !== undefined) {
+			aggregation.push({ $sort: params.sort });
+		}
+		if (params.skip) {
+			aggregation.push({ $skip: params.skip });
+		}
+		if (effectiveLimit) {
+			aggregation.push({ $limit: effectiveLimit });
+		}
+		appendLookupStages(aggregation, params.lookup);
+	} else {
+		appendLookupStages(aggregation, params.lookup);
+		if (params.sort !== undefined) {
+			aggregation.push({ $sort: params.sort });
+		}
+		if (params.skip) {
+			aggregation.push({ $skip: params.skip });
+		}
+		if (effectiveLimit) {
+			aggregation.push({ $limit: effectiveLimit });
+		}
 	}
-	if (params.skip) {
-		aggregation.push({ $skip: params.skip });
-	}
-	if (params.limit) {
-		aggregation.push({ $limit: params.limit });
-	}
+
 	if (params.project) {
 		if (isInclusiveProjection(params.project) && params.link) {
 			for (const singleLink of params.link) {
@@ -117,7 +157,7 @@ export function read(mongo: Link, collection: string, request: MgRequestRead, op
 
 	if (params) {
 		if (params.lookup) {
-			return readAggregation(mongo, collection, query, params);
+			return readAggregation(mongo, collection, query, params, operation);
 		}
 
 		return readDirect(mongo, collection, query, params);

@@ -9,6 +9,12 @@ import {
 } from './query-validator';
 import { errWithDiagnostic, formatDiagnosticMessage, logFromLink } from './logger';
 
+export const WRITE_MAX_RETRIES = 10;
+
+export function expectedActiveIsLastFilter(existingDoc: any, isLastField: string): true | null {
+	return existingDoc?.[isLastField] === true ? true : null;
+}
+
 export class ConcurrentModificationError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -110,7 +116,7 @@ async function updateVersion(
 	try {
 		const updateFilter: any = { ...query };
 		if (conf.versionable) {
-			updateFilter[p.isLast] = true;
+			updateFilter[p.isLast] = expectedActiveIsLastFilter(doc, p.isLast);
 		}
 		if (doc._id) {
 			updateFilter._id = doc._id;
@@ -160,6 +166,7 @@ export async function executeNewVersion(
 
 	const existingOid = existingDoc._id;
 	const existingBusinessId = existingDoc[idColl];
+	const expectedIsLast = expectedActiveIsLastFilter(existingDoc, p.isLast);
 
 	// 1. Tier 1: Multi-Document ACID Transaction via ClientSession
 	const mongoClient = client || (db as any).client;
@@ -191,7 +198,7 @@ export async function executeNewVersion(
 					historicalDoc[p.isLast] = false;
 					historicalDoc[conf.versionField] = vVal;
 
-					const replaceFilter: any = { _id: existingOid, [p.isLast]: true };
+					const replaceFilter: any = { _id: existingOid, [p.isLast]: expectedIsLast };
 					const replaceRes = await coll.replaceOne(replaceFilter, data, { session });
 					if (replaceRes.matchedCount === 0) {
 						if (session.abortTransaction) {
@@ -218,8 +225,8 @@ export async function executeNewVersion(
 					return { data: obj, response: { msg: 'datos versionados' } };
 				} else {
 					const markFilter: any = existingOid !== undefined
-						? { _id: existingOid, [p.isLast]: true }
-						: { [idColl]: existingBusinessId, [p.isLast]: true };
+						? { _id: existingOid, [p.isLast]: expectedIsLast }
+						: { [idColl]: existingBusinessId, [p.isLast]: expectedIsLast };
 
 					const updateRes = await coll.updateOne(markFilter, { $set: { [p.isLast]: false } }, { session });
 					if (updateRes.matchedCount === 0) {
@@ -275,7 +282,7 @@ export async function executeNewVersion(
 		historicalDoc[p.isLast] = false;
 		historicalDoc[conf.versionField] = vVal;
 
-		const replaceFilter: any = { _id: existingOid, [p.isLast]: true };
+		const replaceFilter: any = { _id: existingOid, [p.isLast]: expectedIsLast };
 		const replaceRes = await coll.replaceOne(replaceFilter, data);
 		if (replaceRes.matchedCount === 0) {
 			throw new ConcurrentModificationError(
@@ -311,8 +318,8 @@ export async function executeNewVersion(
 		return { data: obj, response: { msg: 'datos versionados' } };
 	} else {
 		const markFilter: any = existingOid !== undefined
-			? { _id: existingOid, [p.isLast]: true }
-			: { [idColl]: existingBusinessId, [p.isLast]: true };
+			? { _id: existingOid, [p.isLast]: expectedIsLast }
+			: { [idColl]: existingBusinessId, [p.isLast]: expectedIsLast };
 
 		const updateRes = await coll.updateOne(markFilter, { $set: { [p.isLast]: false } });
 		if (updateRes.matchedCount === 0) {
@@ -604,7 +611,7 @@ export async function write(mongo: Link, collection: string, request: MgRequest)
 	// action === 'findDoc'
 	const coll = mongo.collection(collection);
 	const targetId = request.data[idColl];
-	const MAX_RETRIES = 10;
+	const MAX_RETRIES = WRITE_MAX_RETRIES;
 	let attempt = 0;
 
 	while (attempt < MAX_RETRIES) {
@@ -614,6 +621,7 @@ export async function write(mongo: Link, collection: string, request: MgRequest)
 		}
 
 		let doc: any;
+		let activeQuery: any = findQuery;
 		try {
 			doc = await coll.find(findQuery).next();
 		} catch (err) {
@@ -628,13 +636,30 @@ export async function write(mongo: Link, collection: string, request: MgRequest)
 			return { response: { error: 'ha ocurrido un error', msg: 'findDoc => mongoOpWrite' } };
 		}
 
+		if (!doc && conf.versionable) {
+			// Check for legacy / unversioned documents missing [p.isLast] (undefined or null).
+			// A genuine in-flight transition always marks the predecessor with [p.isLast]: false,
+			// so a document without [p.isLast] is never an in-flight transition and should be normalized.
+			const legacyQuery: any = { [idColl]: targetId, [p.isLast]: null };
+			let legacyDoc: any = null;
+			try {
+				legacyDoc = await coll.find(legacyQuery).next();
+			} catch {
+				legacyDoc = null;
+			}
+			if (legacyDoc) {
+				doc = legacyDoc;
+				activeQuery = legacyQuery;
+			}
+		}
+
 		if (doc) {
 			const wm = writeMode(conf, data, doc, now);
 			switch (wm) {
 				case 'overwrite':
-					return overwrite(coll, conf, findQuery, data, mongo, request.user);
+					return overwrite(coll, conf, activeQuery, data, mongo, request.user);
 				case 'updateVersion': {
-					const updRes = await updateVersion(coll, conf, findQuery, data, doc, mongo, request.user);
+					const updRes = await updateVersion(coll, conf, activeQuery, data, doc, mongo, request.user);
 					if (updRes.response?.error === 'concurrency_retry') {
 						attempt++;
 						logFromLink(mongo, {
@@ -653,7 +678,7 @@ export async function write(mongo: Link, collection: string, request: MgRequest)
 					}
 					if (updRes.response?.error === 'switch_to_new_version') {
 						try {
-							return await executeNewVersion(mongo.client, mongo.db, collection, conf, findQuery, data, doc, now, mongo, request.user);
+							return await executeNewVersion(mongo.client, mongo.db, collection, conf, activeQuery, data, doc, now, mongo, request.user);
 						} catch (err: any) {
 							if (err instanceof ConcurrentModificationError || err.name === 'ConcurrentModificationError') {
 								attempt++;
@@ -686,7 +711,7 @@ export async function write(mongo: Link, collection: string, request: MgRequest)
 				}
 				case 'newVersion': {
 					try {
-						return await executeNewVersion(mongo.client, mongo.db, collection, conf, findQuery, data, doc, now, mongo, request.user);
+						return await executeNewVersion(mongo.client, mongo.db, collection, conf, activeQuery, data, doc, now, mongo, request.user);
 					} catch (err: any) {
 						if (err instanceof ConcurrentModificationError || err.name === 'ConcurrentModificationError') {
 							attempt++;
@@ -716,7 +741,7 @@ export async function write(mongo: Link, collection: string, request: MgRequest)
 					}
 				}
 				case 'close':
-					return closeDoc(coll, conf, findQuery, w, mongo, request.user);
+					return closeDoc(coll, conf, activeQuery, w, mongo, request.user);
 				case 'unfair': {
 					const isDocClosed = Boolean(conf.closable && doc[p.closed]);
 					const docUser = doc[p.w]?.user !== undefined ? doc[p.w]?.user : doc[p.w]?.id;
@@ -741,28 +766,62 @@ export async function write(mongo: Link, collection: string, request: MgRequest)
 					return { response: { error: 'write mode unknown' } };
 			}
 		} else {
-			// doc with _isLast: true was not found.
-			// If collection is versionable, check if ANY historical version of targetId exists!
-			// If it exists, another concurrent worker has retired predecessor and is inserting successor.
+			// Neither an active ([p.isLast]: true) nor a legacy ([p.isLast]: null/missing) document was found.
+			// If collection is versionable, check strictly for retired versions ([p.isLast]: false).
+			// If found, either another concurrent worker is mid-transition or all versions were retired/orphaned.
 			if (conf.versionable) {
-				let existingAny: any;
+				let retiredDoc: any;
 				try {
-					existingAny = await coll.find({ [idColl]: targetId }).next();
+					retiredDoc = await coll.find({ [idColl]: targetId, [p.isLast]: false }).next();
 				} catch {
-					existingAny = null;
+					retiredDoc = null;
 				}
-				if (existingAny) {
+				if (retiredDoc) {
 					attempt++;
+					const existingIsLast = retiredDoc[p.isLast];
 					logFromLink(mongo, {
 						level: 'warn',
 						collection,
 						operation: 'write',
 						user: request.user,
-						message: 'In-flight version transition detected, retrying write',
-						data: { attempt, maxRetries: MAX_RETRIES }
+						traceId,
+						trace: traceId,
+						message: formatDiagnosticMessage(
+							collection,
+							'write',
+							request.user,
+							'In-flight version transition detected, retrying write',
+							`No active version (${p.isLast}: true) found for ${idColl}=${targetId}, but retired version (${p.isLast}: false) exists (attempt ${attempt}/${MAX_RETRIES})`,
+							traceId
+						),
+						data: {
+							reason: 'in_flight_version_transition',
+							collection,
+							operation: 'write',
+							idField: idColl,
+							targetId,
+							isLastField: p.isLast,
+							existingIsLast,
+							attempt,
+							maxRetries: MAX_RETRIES
+						}
 					});
 					if (attempt >= MAX_RETRIES) {
-						return { response: { error: `Conflicto de concurrencia al buscar versión activa tras ${MAX_RETRIES} intentos` } };
+						return errWithDiagnostic(
+							`Conflicto de concurrencia al buscar versión activa tras ${MAX_RETRIES} intentos`,
+							`No active version (${p.isLast}: true) found for ${idColl}=${targetId} in collection '${collection}' after ${MAX_RETRIES} attempts; only retired version(s) (${p.isLast}: false) exist (orphaned or invalidated entity)`,
+							{
+								reason: 'no_active_version_found',
+								collection,
+								operation: 'write',
+								idField: idColl,
+								targetId,
+								isLastField: p.isLast,
+								existingIsLast,
+								attempts: attempt,
+								maxRetries: MAX_RETRIES
+							}
+						);
 					}
 					await new Promise((r) => setTimeout(r, 10 * attempt + Math.floor(Math.random() * 20)));
 					continue;

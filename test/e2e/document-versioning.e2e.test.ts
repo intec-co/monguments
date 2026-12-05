@@ -118,4 +118,58 @@ describe('Document Versioning E2E', () => {
 		expect(activeDoc._id).toBe(createdDoc._id);
 		expect(activeDoc.content).toBe('versionable2 updated');
 	});
+
+	it('should normalize a legacy document missing _isLast on write instead of failing with concurrency conflict', async () => {
+		const coll = mg.getCollection('versionable1');
+		await coll.insertOne({
+			id: 701,
+			content: 'legacy without isLast'
+		});
+
+		const res = await mg.process(
+			'versionable1',
+			{
+				data: { id: 701, content: 'updated from legacy' },
+				operation: 'write',
+				user: 1
+			},
+			'RW_'
+		);
+
+		expect(res.response?.error).toBeUndefined();
+		expect(res.response?.msg).toBe('datos versionados');
+
+		const allVersions = await coll.find({ id: 701 }).toArray();
+		expect(allVersions).toHaveLength(2);
+		const active = allVersions.filter((d) => d._isLast === true);
+		const historical = allVersions.filter((d) => d._isLast === false);
+		expect(active).toHaveLength(1);
+		expect(active[0].content).toBe('updated from legacy');
+		expect(historical).toHaveLength(1);
+		expect(historical[0].content).toBe('legacy without isLast');
+	});
+
+	it('should reject write strictly when only retired (_isLast: false) versions exist for targetId', async () => {
+		const coll = mg.getCollection('versionable1');
+		await coll.insertOne({
+			id: 702,
+			content: 'retired/invalidated doc',
+			_isLast: false
+		});
+
+		const res = await mg.process(
+			'versionable1',
+			{
+				data: { id: 702, content: 'attempt to overwrite retired' },
+				operation: 'write',
+				user: 1
+			},
+			'RW_'
+		);
+
+		expect(res.response?.error).toBe('Conflicto de concurrencia al buscar versión activa tras 10 intentos');
+		const allVersions = await coll.find({ id: 702 }).toArray();
+		expect(allVersions).toHaveLength(1);
+		expect(allVersions[0]._isLast).toBe(false);
+	});
 });

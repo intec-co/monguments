@@ -329,7 +329,7 @@ For collections with `versionable: true`, `newVersion` implements a 4-tier consi
 - **Tier 1 (ACID Transactions)**: Uses `ClientSession.startTransaction()` on replica sets. Predecessor retirement and successor insertion commit atomically.
 - **Tier 2 (Optimistic Concurrency Control / CAS)**: Atomic filter on `{ _id: prevId, _isLast: true }` setting `_isLast: false`. Throws `ConcurrentModificationError` if `matchedCount === 0`.
 - **Tier 3 (Compensating Rollback)**: On standalone instances, restores `_isLast: true` on predecessor if `insertOne` fails.
-- **Tier 4 (Jittered Retry Loop)**: Automatically retries up to 10 attempts with randomized backoff (`10ms * attempt + random(20ms)`), detecting in-flight transitions.
+- **Tier 4 (Jittered Retry Loop, Legacy Normalization & Strict Orphan Guard)**: Automatically retries up to 10 attempts (`WRITE_MAX_RETRIES = 10`) with randomized backoff (`10ms * attempt + random(20ms)`). Legacy documents lacking `_isLast` (`{ [id]: targetId, [isLast]: null }`) are normalized directly via atomic CAS instead of triggering false in-flight retries; retries run strictly when retired `{ [id]: targetId, [isLast]: false }` documents exist, returning a rich diagnostic error (`reason: 'no_active_version_found'`) if exhausted without reactivating orphaned/invalidated entities.
 
 #### 3. Set (`monguments.set`)
 Partial update of allowed fields (`set` array in schema).
@@ -434,6 +434,12 @@ export interface MgLink {
   to: string;
   query?: string;
   asArray?: boolean;
+  limit?: number;
+  skip?: number;
+  sort?: Record<string, 1 | -1>;
+  project?: Record<string, 0 | 1 | boolean>;
+  excludeHistory?: boolean;
+  extraMatch?: Record<string, string>;
 }
 ```
 
@@ -441,6 +447,10 @@ export interface MgLink {
 - **`to`**: Target field name where linked document(s) will be attached.
 - **`asArray`**: If `true`, returns an array of matched records instead of unwinding to a single object.
 - **`query`**: Optional custom JSON query template mapping the foreign field. For example, `query: "{\"id\":from}"` dynamically binds the local `from` field value to the foreign collection's `id` field, rather than defaulting to the collection's consecutive key `idColl`. Supports both `"from"` and `from` identifiers as value placeholders.
+- **`project`**: Optional per-link projection applied inside the lookup pipeline (yields to server-side `projections` on the target collection if configured).
+- **`excludeHistory`**: Strips fields matching `properties.history` (`*_h`, `_h_*`, etc.) from the linked field (or across the entire response when `params.excludeHistory: true` is set on `MGParamsRead`).
+- **`extraMatch`**: Optional `{ [foreignField]: rootField }` map combined via `$expr.$and` while maintaining strict `owner` matching.
+- **Pipeline Pushdown**: When `params.sort` does not reference a linked `to` alias, `$sort`, `$skip`, and `$limit` execute before `$lookup` stages.
 
 #### Security Invariants for Owned Links
 When a linked collection defines an `owner` property:

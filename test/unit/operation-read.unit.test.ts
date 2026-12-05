@@ -160,12 +160,59 @@ describe('OperationRead Unit', () => {
 
 		expect(mockCollection.aggregate).toHaveBeenCalledWith([
 			{ $match: { a: 1 } },
-			{ $lookup: request.params.lookup[0] },
-			request.params.lookup[1],
 			{ $sort: { a: -1 } },
 			{ $skip: 5 },
 			{ $limit: 20 },
+			{ $lookup: request.params.lookup[0] },
+			request.params.lookup[1],
 			{ $project: { a: 1, others1: 1 } }
+		]);
+	});
+
+	it('should place $lookup BEFORE $sort, $skip, $limit when sort references a linked field', () => {
+		mockMongo.getCollectionProperties.mockReturnValue(undefined);
+
+		const request = {
+			data: { status: 'pay' },
+			params: {
+				link: [{ collection: 'person', from: 'id', to: 'person' }],
+				lookup: { from: 'person', localField: 'id', foreignField: 'id', as: 'person' },
+				sort: { 'person.name': 1 },
+				skip: 5,
+				limit: 10
+			}
+		};
+
+		read(mockMongo, 'testColl', request, 'readList');
+
+		expect(mockCollection.aggregate).toHaveBeenCalledWith([
+			{ $match: { status: 'pay' } },
+			{ $lookup: request.params.lookup },
+			{ $sort: { 'person.name': 1 } },
+			{ $skip: 5 },
+			{ $limit: 10 }
+		]);
+	});
+
+	it('should pushdown $limit: 1 before $lookup on read operation when sort does not reference link', () => {
+		mockMongo.getCollectionProperties.mockReturnValue(undefined);
+
+		const request = {
+			data: { id: 1 },
+			params: {
+				link: [{ collection: 'person', from: 'id', to: 'person' }],
+				lookup: { from: 'person', localField: 'id', foreignField: 'id', as: 'person' },
+				sort: { date: -1 }
+			}
+		};
+
+		read(mockMongo, 'testColl', request, 'read');
+
+		expect(mockCollection.aggregate).toHaveBeenCalledWith([
+			{ $match: { id: 1 } },
+			{ $sort: { date: -1 } },
+			{ $limit: 1 },
+			{ $lookup: request.params.lookup }
 		]);
 	});
 

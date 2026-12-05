@@ -266,4 +266,43 @@ describe('Link Aggregation & Projections E2E', () => {
 			expect(data.title).toBe('Title 2');
 		});
 	});
+
+	describe('Pagination Pushdown, Link Projection, ExtraMatch & excludeHistory E2E', () => {
+		it('should paginate root with sort/skip/limit, apply per-link project, and strip history when excludeHistory is true', async () => {
+			await mg.getCollection('mainColl').insertMany([
+				{ id: 10, title: 'Zeta', authorId: 'auth_100', user1: 50, orderCode: 901, _h_title: [{ value: 'Old Z' }] },
+				{ id: 11, title: 'Alpha', authorId: 'auth_200', user1: 50, orderCode: 902, _h_title: [{ value: 'Old A' }] }
+			]);
+			await mg.getCollection('linkedColl').updateOne(
+				{ authId: 'auth_200' },
+				{ $set: { _h_bio: [{ value: 'Old Bio' }] } }
+			);
+
+			const res = await mg.process('mainColl', {
+				operation: 'readList',
+				user: 50,
+				data: { user1: 50 },
+				params: {
+					sort: { title: 1 },
+					skip: 0,
+					limit: 1,
+					excludeHistory: true,
+					project: { id: 1, title: 1, _h_title: 1 },
+					link: [
+						{
+							collection: 'linkedColl',
+							from: 'authorId',
+							to: 'author',
+							project: { name: 1, _h_bio: 1 }
+						}
+					]
+				}
+			}, 'RW_');
+
+			expect(res.data).toHaveLength(1);
+			expect(res.data[0].title).toBe('Alpha');
+			expect(res.data[0]._h_title).toBeUndefined();
+			expect(res.data[0].author).toEqual({ name: 'Author Two' });
+		});
+	});
 });
