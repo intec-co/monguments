@@ -9,7 +9,7 @@ export default defineConfig({
 		hookTimeout: 30000,
 		coverage: {
 			provider: 'v8',
-			reporter: ['text', 'json', 'html'],
+			reporter: ['text', 'json', 'html', 'lcov'],
 			include: ['lib/**/*.ts'],
 			exclude: ['lib/interfaces.ts', 'lib/tools.ts', 'lib/index.ts']
 		}
