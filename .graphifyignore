@@ -1,0 +1,18 @@
+# Secrets and sensitive configuration
+secrets.json
+**/secrets.json
+.env
+.env.*
+*.env
+config.env
+**/config.env
+*.pem
+*.key
+key
+**/key
+
+# Graphify output and build artifacts
+graphify-out/
+node_modules/
+dist/
+coverage/
